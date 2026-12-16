@@ -1,0 +1,188 @@
+---
+- name: Provision Zephyr Rootless Podman CI Host
+  hosts: zephyr_builders
+  become: true
+  vars:
+    build_user: zephyr-build-user
+    cache_dir: /var/cache/zephyr-ci
+    zephyr_image: docker.io/zephyrprojectrtos/ci:v0.30.0
+    gh_repo_url: "https://github.com/YOUR_USER/YOUR_PRIVATE_REPO"
+    runner_labels: "zephyr-podman"
+    # Pass via CLI on first run: -e "gh_runner_token=AABBCC..."
+    gh_runner_token: ""
+
+  tasks:
+    - name: Verify 64-bit architecture
+      ansible.builtin.assert:
+        that:
+          - ansible_architecture in ['aarch64', 'x86_64']
+        fail_msg: "64-bit OS (aarch64 or x86_64) is required for GitHub Runner and Zephyr SDK."
+
+    - name: Install Podman, runner dependencies, and ACL for Ansible unprivileged become
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - acl
+          - podman
+          - uidmap
+          - slirp4netns
+          - pasta
+          - fuse-overlayfs
+          - dbus-user-session
+          - curl
+          - jq
+          - git
+          - tar
+          - ca-certificates
+          - libicu-dev
+        state: present
+
+    - name: Create build user
+      ansible.builtin.user:
+        name: "{{ build_user }}"
+        shell: /bin/bash
+        create_home: true
+        state: present
+      register: build_user_info
+
+    - name: Ensure subuid and subgid ranges exist for rootless Podman
+      ansible.builtin.lineinfile:
+        path: "{{ item }}"
+        regexp: "^{{ build_user }}:"
+        line: "{{ build_user }}:100000:65536"
+        state: present
+      loop:
+        - /etc/subuid
+        - /etc/subgid
+
+    - name: Check if systemd lingering is enabled for build user
+      ansible.builtin.stat:
+        path: "/var/lib/systemd/linger/{{ build_user }}"
+      register: linger_file
+
+    - name: Enable systemd lingering (creates /run/user/UID without machinectl)
+      ansible.builtin.command:
+        cmd: "loginctl enable-linger {{ build_user }}"
+      when: not linger_file.stat.exists
+
+    - name: Create persistent Zephyr CI cache directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: "{{ build_user }}"
+        group: "{{ build_user }}"
+        mode: "0755"
+      loop:
+        - "{{ cache_dir }}"
+        - "{{ cache_dir }}/west"
+        - "{{ cache_dir }}/ccache"
+        - "{{ cache_dir }}/pip"
+
+    - name: Pre-pull Zephyr CI image into rootless Podman store
+      become: true
+      become_user: "{{ build_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ build_user_info.uid }}"
+      containers.podman.podman_image:
+        name: "{{ zephyr_image }}"
+        state: present
+
+    - name: Create actions-runner directory
+      ansible.builtin.file:
+        path: "/home/{{ build_user }}/actions-runner"
+        state: directory
+        owner: "{{ build_user }}"
+        group: "{{ build_user }}"
+        mode: "0755"
+
+    - name: Check if GitHub Runner is already registered
+      ansible.builtin.stat:
+        path: "/home/{{ build_user }}/actions-runner/.runner"
+      register: runner_registered
+
+    - name: Download and register GitHub Actions Runner
+      when: not runner_registered.stat.exists
+      block:
+        - name: Ensure gh_runner_token was provided for initial registration
+          ansible.builtin.assert:
+            that:
+              - gh_runner_token | length > 0
+            fail_msg: "Runner is not registered yet. Re-run with -e 'gh_runner_token=YOUR_TOKEN'."
+
+        - name: Fetch latest GitHub Actions Runner release metadata
+          ansible.builtin.uri:
+            url: https://api.github.com/repos/actions/runner/releases/latest
+            return_content: true
+          register: runner_release
+
+        - name: Download and extract GitHub Actions Runner tarball
+          become: true
+          become_user: "{{ build_user }}"
+          vars:
+            runner_ver: "{{ runner_release.json.tag_name | regex_replace('^v', '') }}"
+            runner_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'x64' }}"
+          ansible.builtin.unarchive:
+            src: "https://github.com/actions/runner/releases/download/v{{ runner_ver }}/actions-runner-linux-{{ runner_arch }}-{{ runner_ver }}.tar.gz"
+            dest: "/home/{{ build_user }}/actions-runner"
+            remote_src: true
+
+        - name: Register runner unattended
+          become: true
+          become_user: "{{ build_user }}"
+          no_log: true
+          ansible.builtin.command:
+            chdir: "/home/{{ build_user }}/actions-runner"
+            cmd: >
+              ./config.sh
+              --url {{ gh_repo_url }}
+              --token {{ gh_runner_token }}
+              --labels {{ runner_labels }}
+              --unattended
+              --replace
+
+    - name: Check if runner systemd service is installed
+      ansible.builtin.find:
+        paths: /etc/systemd/system
+        patterns: "actions.runner.*.service"
+      register: runner_service_files
+
+    - name: Install runner systemd service via svc.sh
+      ansible.builtin.command:
+        chdir: "/home/{{ build_user }}/actions-runner"
+        cmd: "./svc.sh install {{ build_user }}"
+      when: runner_service_files.matched == 0
+
+    - name: Re-scan systemd unit name
+      ansible.builtin.find:
+        paths: /etc/systemd/system
+        patterns: "actions.runner.*.service"
+      register: active_runner_service
+
+    - name: Create systemd drop-in directory for XDG_RUNTIME_DIR
+      ansible.builtin.file:
+        path: "{{ active_runner_service.files[0].path }}.d"
+        state: directory
+        mode: "0755"
+
+    - name: Configure XDG_RUNTIME_DIR override for rootless Podman in runner service
+      ansible.builtin.copy:
+        dest: "{{ active_runner_service.files[0].path }}.d/podman-env.conf"
+        mode: "0644"
+        content: |
+          [Service]
+          Environment="XDG_RUNTIME_DIR=/run/user/{{ build_user_info.uid }}"
+      register: systemd_override
+
+    - name: Ensure GitHub Actions Runner service is enabled and started
+      ansible.builtin.systemd:
+        name: "{{ active_runner_service.files[0].path | basename }}"
+        daemon_reload: "{{ systemd_override.changed }}"
+        enabled: true
+        state: "{{ 'restarted' if systemd_override.changed else 'started' }}"
+
+    - name: Configure weekly rootless Podman prune cron job
+      ansible.builtin.cron:
+        name: "Weekly Podman prune for Zephyr CI"
+        special_time: weekly
+        user: "{{ build_user }}"
+        job: "XDG_RUNTIME_DIR=/run/user/{{ build_user_info.uid }} podman system prune -f >/dev/null 2>&1"
