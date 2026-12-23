@@ -1,0 +1,6 @@
+---
+# Platform-specific packages for RPi4 hosts (Debian 12 / Raspberry Pi OS era).
+# NOTE: untested. docker.io/zephyrprojectrtos/ci may lack an arm64 variant;
+# verify before relying on this host as a real CI builder.
+podman_net_packages:
+  - pasta

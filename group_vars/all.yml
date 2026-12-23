@@ -1,0 +1,28 @@
+---
+# Shared settings for all Zephyr CI hosts (platform-independent).
+build_user: zephyr-build-user
+cache_dir: /var/cache/zephyr-ci
+zephyr_image: docker.io/zephyrprojectrtos/ci:v0.30.0
+gh_repo_url: "https://github.com/skratochwil-inovex/example-zephyr-downstream-repo"
+runner_labels: "zephyr-podman"
+
+# Pass via CLI on first run: -e "gh_runner_token=AABBCC..."
+gh_runner_token: ""
+
+# Package sets used by site.yml. podman_net_packages is overridden per
+# platform group (e.g. group_vars/debian13.yml, group_vars/rpi4.yml).
+ci_base_packages:
+  - acl
+  - uidmap
+  - slirp4netns
+  - fuse-overlayfs
+  - dbus-user-session
+
+ci_runner_packages:
+  - curl
+  - jq
+  - git
+  - tar
+  - ca-certificates
+  - libicu-dev
+  - podman

@@ -1,15 +1,10 @@
 ---
+# Generic Zephyr CI host provisioning playbook.
+# Platform-specific differences live in group_vars/<platform>.yml
+# (selected automatically via the inventory group membership).
 - name: Provision Zephyr Rootless Podman CI Host
   hosts: zephyr_builders
   become: true
-  vars:
-    build_user: zephyr-build-user
-    cache_dir: /var/cache/zephyr-ci
-    zephyr_image: docker.io/zephyrprojectrtos/ci:v0.30.0
-    gh_repo_url: "https://github.com/skratochwil-inovex/example-zephyr-downstream-repo"
-    runner_labels: "zephyr-podman"
-    # Pass via CLI on first run: -e "gh_runner_token=AABBCC..."
-    gh_runner_token: ""
 
   tasks:
     - name: Verify 64-bit architecture
@@ -21,20 +16,7 @@
     - name: Install Podman, runner dependencies, and ACL for Ansible unprivileged become
       ansible.builtin.apt:
         update_cache: true
-        name:
-          - acl
-          - podman
-          - uidmap
-          - slirp4netns
-          - passt
-          - fuse-overlayfs
-          - dbus-user-session
-          - curl
-          - jq
-          - git
-          - tar
-          - ca-certificates
-          - libicu-dev
+        name: "{{ ci_base_packages + podman_net_packages + ci_runner_packages }}"
         state: present
 
     - name: Create build user

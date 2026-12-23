@@ -1,0 +1,5 @@
+---
+# Platform-specific packages for Debian 13 (trixie) hosts.
+# passt replaced pasta as the rootless networking helper in Debian 13.
+podman_net_packages:
+  - passt
